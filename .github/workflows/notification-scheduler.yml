@@ -19,4 +19,5 @@ jobs:
       - name: Call notification processor
         env:
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
-        run: curl -fsS --max-time 120 -H "Authorization: Bearer $CRON_SECRET" https://www.clinecxa.lk/api/notification/process
+        run: |
+          curl -fsS --max-time 120 -H "Authorization: Bearer $CRON_SECRET" https://www.clinecxa.lk/api/notification/process
