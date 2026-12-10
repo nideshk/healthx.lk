@@ -1,0 +1,22 @@
+name: notification-scheduler
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: notification-scheduler
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  process-notifications:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Call notification processor
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: curl -fsS --max-time 120 -H "Authorization: Bearer $CRON_SECRET" https://www.clinecxa.lk/api/notification/process
