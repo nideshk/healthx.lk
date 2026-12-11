@@ -258,21 +258,28 @@ export async function processNotifications() {
         });
       }
 
-      await supabaseAdmin
+      const { error: sentUpdateError } = await supabaseAdmin
         .from("notifications")
         .update({
           status: "sent",
           sent_at: new Date().toISOString(),
         })
         .eq("id", n.id);
+
+      if (sentUpdateError) {
+        console.error("Failed to mark notification as sent", n.id, sentUpdateError);
+      }
     } catch (err: any) {
-      await supabaseAdmin
+      const { error: failedUpdateError } = await supabaseAdmin
         .from("notifications")
         .update({
           status: "failed",
-          error_message: err?.message?.slice(0, 500),
         })
         .eq("id", n.id);
+
+      if (failedUpdateError) {
+        console.error("Failed to mark notification as failed", n.id, failedUpdateError);
+      }
 
       console.error("Notification failed", n.id, err);
     }
