@@ -24,6 +24,8 @@ function scheduleImmediateSend(eventType: string, ids: string[]) {
   if (!isImmediateBookingEvent(eventType)) return;
 
   const state = getImmediateSendState();
+  if (!state) return;
+
   state.ids.push(...ids);
   if (state.scheduled) return;
   state.scheduled = true;
@@ -38,9 +40,7 @@ function scheduleImmediateSend(eventType: string, ids: string[]) {
   try {
     after(run);
   } catch {
-    // notify() can run outside a Next.js request (tests, scripts). Do not
-    // block or fail the caller; the scheduled worker remains the backup.
-    void run();
+    // No Next.js request context: leave the rows pending for the scheduler.
   }
 }
 

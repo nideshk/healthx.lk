@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMemoryDb, createMemorySupabase, type MemoryDb } from "./helpers/memorySupabase";
 
 const { afterCallbacks, sendEmail, sendSMS, state } = vi.hoisted(() => {
+  // Next's work store uses FakeAsyncLocalStorage unless the Node global exists.
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { AsyncLocalStorage } = require("node:async_hooks") as typeof import("node:async_hooks");
+  (globalThis as any).AsyncLocalStorage = AsyncLocalStorage;
   return {
     afterCallbacks: [] as Array<() => unknown>,
     sendEmail: vi.fn(async (_params: { to: string; subject?: string; html?: string }) => ({})),
@@ -50,9 +54,13 @@ import {
   shouldSkipOutbound,
   skipReasonForOutbound,
 } from "../src/lib/notifications/deliveryPolicy";
-import { resetImmediateSendStateForTests } from "../src/lib/notifications/immediateSendQueue";
+import { workAsyncStorage } from "next/dist/server/app-render/work-async-storage.external";
 
 let db: MemoryDb = createMemoryDb();
+
+function withRequest<T>(fn: () => Promise<T>): Promise<T> {
+  return workAsyncStorage.run({} as any, fn);
+}
 
 async function flushAfter() {
   const queued = afterCallbacks.splice(0, afterCallbacks.length);
@@ -118,7 +126,6 @@ beforeEach(() => {
   state.db = db;
   state.client = createMemorySupabase(db);
   afterCallbacks.length = 0;
-  resetImmediateSendStateForTests();
   sendEmail.mockReset();
   sendEmail.mockResolvedValue({});
   sendSMS.mockReset();
@@ -134,7 +141,7 @@ afterEach(() => {
 
 describe("immediate notification send", () => {
   it("sends newly queued booking confirmation rows after notify()", async () => {
-    await notify({
+    await withRequest(() => notify({
       userId: "user-1",
       role: "patient",
       eventType: "appointment_confirmed",
@@ -147,7 +154,7 @@ describe("immediate notification send", () => {
         appointment_id: "appt-live",
         recipientName: "Patient",
       },
-    });
+    }));
 
     expect(sendEmail).not.toHaveBeenCalled();
     expect(db.notifications.every((row) => row.status === "pending")).toBe(true);
@@ -172,7 +179,7 @@ describe("immediate notification send", () => {
       payload: { email: "old@example.test" },
     });
 
-    await notify({
+    await withRequest(() => notify({
       userId: "user-1",
       role: "patient",
       eventType: "appointment_confirmed",
@@ -183,7 +190,7 @@ describe("immediate notification send", () => {
         email: "patient@example.test",
         appointment_id: "appt-live",
       },
-    });
+    }));
     await flushAfter();
 
     const backlog = db.notifications.find((row) => row.id === "backlog-1");
@@ -196,6 +203,63 @@ describe("immediate notification send", () => {
   it("sends immediately only when VERCEL_ENV is production", async () => {
     process.env.VERCEL_ENV = "preview";
 
+    await withRequest(() => notify({
+      userId: "user-1",
+      role: "patient",
+      eventType: "appointment_confirmed",
+      title: "Appointment Confirmed",
+      message: "Your appointment is confirmed",
+      channels: ["email"],
+      payload: {
+        email: "patient@example.test",
+        appointment_id: "appt-live",
+      },
+    }));
+
+    expect(afterCallbacks).toHaveLength(0);
+    await flushAfter();
+    expect(sendEmail).not.toHaveBeenCalled();
+    expect(db.notifications[0].status).toBe("pending");
+  });
+
+  it("leaves login emails for the scheduler", async () => {
+    await withRequest(() => notify({
+      userId: "user-1",
+      role: "patient",
+      eventType: "auth.login",
+      title: "New Login Detected",
+      message: "Signed in",
+      channels: ["email"],
+      payload: { email: "patient@example.test" },
+    }));
+
+    expect(afterCallbacks).toHaveLength(0);
+    expect(db.notifications[0].status).toBe("pending");
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  it("leaves future scheduled rows pending", async () => {
+    await withRequest(() => notify({
+      userId: "user-1",
+      role: "patient",
+      eventType: "appointment_reminder",
+      title: "Reminder",
+      message: "Soon",
+      channels: ["email"],
+      scheduledAt: hoursFromNow(2),
+      payload: {
+        email: "patient@example.test",
+        appointment_id: "appt-live",
+      },
+    }));
+
+    expect(afterCallbacks).toHaveLength(0);
+    await processNotifications();
+    expect(sendEmail).not.toHaveBeenCalled();
+    expect(db.notifications[0].status).toBe("pending");
+  });
+
+  it("leaves rows pending when notify() runs without a request context", async () => {
     await notify({
       userId: "user-1",
       role: "patient",
@@ -210,63 +274,27 @@ describe("immediate notification send", () => {
     });
 
     expect(afterCallbacks).toHaveLength(0);
-    await flushAfter();
-    expect(sendEmail).not.toHaveBeenCalled();
-    expect(db.notifications[0].status).toBe("pending");
-  });
-
-  it("leaves login emails for the scheduler", async () => {
-    await notify({
-      userId: "user-1",
-      role: "patient",
-      eventType: "auth.login",
-      title: "New Login Detected",
-      message: "Signed in",
-      channels: ["email"],
-      payload: { email: "patient@example.test" },
-    });
-
-    expect(afterCallbacks).toHaveLength(0);
     expect(db.notifications[0].status).toBe("pending");
     expect(sendEmail).not.toHaveBeenCalled();
-  });
-
-  it("leaves future scheduled rows pending", async () => {
-    await notify({
-      userId: "user-1",
-      role: "patient",
-      eventType: "appointment_reminder",
-      title: "Reminder",
-      message: "Soon",
-      channels: ["email"],
-      scheduledAt: hoursFromNow(2),
-      payload: {
-        email: "patient@example.test",
-        appointment_id: "appt-live",
-      },
-    });
-
-    expect(afterCallbacks).toHaveLength(0);
-    await processNotifications();
-    expect(sendEmail).not.toHaveBeenCalled();
-    expect(db.notifications[0].status).toBe("pending");
   });
 
   it("shares one sequential email cap across multiple notify() calls", async () => {
-    for (let i = 0; i < 9; i++) {
-      await notify({
-        userId: null,
-        role: "guest",
-        eventType: "appointment_invite",
-        title: "Invite",
-        message: "Join",
-        channels: ["email"],
-        payload: {
-          email: `guest${i}@example.test`,
-          appointment_id: "appt-live",
-        },
-      });
-    }
+    await withRequest(async () => {
+      for (let i = 0; i < 9; i++) {
+        await notify({
+          userId: null,
+          role: "guest",
+          eventType: "appointment_invite",
+          title: "Invite",
+          message: "Join",
+          channels: ["email"],
+          payload: {
+            email: `guest${i}@example.test`,
+            appointment_id: "appt-live",
+          },
+        });
+      }
+    });
 
     expect(afterCallbacks).toHaveLength(1);
     await flushAfter();
@@ -276,21 +304,135 @@ describe("immediate notification send", () => {
     expect(db.notifications.filter((row) => row.status === "pending")).toHaveLength(1);
   });
 
-  it("counts confirmation copies toward the immediate email cap", async () => {
-    for (let i = 0; i < 3; i++) {
-      await notify({
-        userId: "user-1",
-        role: "patient",
-        eventType: "appointment_confirmed",
-        title: "Appointment Confirmed",
-        message: "Confirmed",
+  it("shares the cap across concurrent notify() calls in one request", async () => {
+    await withRequest(async () => {
+      await Promise.all(
+        Array.from({ length: 9 }, (_, i) =>
+          notify({
+            userId: null,
+            role: "guest",
+            eventType: "appointment_invite",
+            title: "Invite",
+            message: "Join",
+            channels: ["email"],
+            payload: {
+              email: `guest${i}@example.test`,
+              appointment_id: "appt-live",
+            },
+          }),
+        ),
+      );
+    });
+
+    expect(afterCallbacks).toHaveLength(1);
+    await flushAfter();
+    expect(sendEmail).toHaveBeenCalledTimes(8);
+    expect(db.notifications.filter((row) => row.status === "pending")).toHaveLength(1);
+  });
+
+  it("isolates immediate-send state between two requests", async () => {
+    await withRequest(async () => {
+      for (let i = 0; i < 8; i++) {
+        await notify({
+          userId: null,
+          role: "guest",
+          eventType: "appointment_invite",
+          title: "Invite",
+          message: "Join",
+          channels: ["email"],
+          payload: {
+            email: `a${i}@example.test`,
+            appointment_id: "appt-live",
+          },
+        });
+      }
+    });
+    await flushAfter();
+    expect(sendEmail).toHaveBeenCalledTimes(8);
+
+    await withRequest(() =>
+      notify({
+        userId: null,
+        role: "guest",
+        eventType: "appointment_invite",
+        title: "Invite",
+        message: "Join",
         channels: ["email"],
         payload: {
-          email: "patient@example.test",
+          email: "b@example.test",
           appointment_id: "appt-live",
         },
+      }),
+    );
+    await flushAfter();
+
+    expect(sendEmail).toHaveBeenCalledTimes(9);
+    expect(db.notifications.find((row) => row.payload?.email === "b@example.test")?.status).toBe(
+      "sent",
+    );
+  });
+
+  it("drains ids added while the immediate queue is sending, within the cap", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started = false;
+    sendEmail.mockImplementation(async () => {
+      if (!started) {
+        started = true;
+        await gate;
+      }
+      return {};
+    });
+
+    await withRequest(async () => {
+      await notify({
+        userId: null,
+        role: "guest",
+        eventType: "appointment_invite",
+        title: "Invite",
+        message: "Join",
+        channels: ["email"],
+        payload: { email: "first@example.test", appointment_id: "appt-live" },
       });
-    }
+
+      const drain = flushAfter();
+      await vi.waitFor(() => expect(sendEmail).toHaveBeenCalled());
+      await notify({
+        userId: null,
+        role: "guest",
+        eventType: "appointment_invite",
+        title: "Invite",
+        message: "Join",
+        channels: ["email"],
+        payload: { email: "second@example.test", appointment_id: "appt-live" },
+      });
+      release();
+      await drain;
+    });
+
+    expect(sendEmail).toHaveBeenCalledTimes(2);
+    expect(db.notifications.every((row) => row.status === "sent")).toBe(true);
+  });
+
+  it("counts confirmation copies toward the immediate email cap", async () => {
+    await withRequest(async () => {
+      for (let i = 0; i < 3; i++) {
+        await notify({
+          userId: "user-1",
+          role: "patient",
+          eventType: "appointment_confirmed",
+          title: "Appointment Confirmed",
+          message: "Confirmed",
+          channels: ["email"],
+          payload: {
+            email: "patient@example.test",
+            appointment_id: "appt-live",
+          },
+        });
+      }
+    });
 
     await flushAfter();
 
@@ -388,18 +530,20 @@ describe("booking unaffected by send failure", () => {
     sendEmail.mockRejectedValue(new Error("smtp down for patient@example.test"));
 
     await expect(
-      notify({
-        userId: "user-1",
-        role: "patient",
-        eventType: "appointment_confirmed",
-        title: "Appointment Confirmed",
-        message: "Your appointment is confirmed",
-        channels: ["email"],
-        payload: {
-          email: "patient@example.test",
-          appointment_id: "appt-live",
-        },
-      }),
+      withRequest(() =>
+        notify({
+          userId: "user-1",
+          role: "patient",
+          eventType: "appointment_confirmed",
+          title: "Appointment Confirmed",
+          message: "Your appointment is confirmed",
+          channels: ["email"],
+          payload: {
+            email: "patient@example.test",
+            appointment_id: "appt-live",
+          },
+        }),
+      ),
     ).resolves.toBeUndefined();
 
     await expect(flushAfter()).resolves.toBeUndefined();
@@ -642,6 +786,41 @@ describe("batch limit and priority", () => {
     expect(db.notifications.filter((row) => row.status === "pending")).toHaveLength(4);
   });
 
+  it("sends time-sensitive booking mail even when 100 older non-expiring rows fill the scan window", async () => {
+    for (let i = 0; i < 100; i++) {
+      db.notifications.push({
+        id: `welcome-${i}`,
+        channel: "email",
+        status: "pending",
+        event_type: "WELCOME",
+        scheduled_at: hoursAgo(2),
+        created_at: hoursAgo(2),
+        title: "Welcome",
+        message: "Hello",
+        payload: { email: `old${i}@example.test` },
+      });
+    }
+    db.notifications.push({
+      id: "fresh-confirm",
+      channel: "email",
+      status: "pending",
+      event_type: "appointment_confirmed",
+      scheduled_at: hoursAgo(0.1),
+      created_at: hoursAgo(0.1),
+      title: "Appointment Confirmed",
+      message: "Confirmed",
+      payload: {
+        email: "patient@example.test",
+        appointment_id: "appt-live",
+      },
+    });
+
+    await processNotifications();
+
+    expect(sendEmail.mock.calls.some((call) => call[0]?.to === "patient@example.test")).toBe(true);
+    expect(db.notifications.find((row) => row.id === "fresh-confirm")?.status).toBe("sent");
+  });
+
   it("still sends a fresh email when stale, SMS, and in-app rows are queued first", async () => {
     for (let i = 0; i < 20; i++) {
       db.notifications.push({
@@ -734,23 +913,25 @@ describe("Zoho account block", () => {
       response: "550 5.4.6 Unusual sending activity detected",
     });
 
-    await notify({
-      userId: null,
-      role: "guest",
-      eventType: "appointment_invite",
-      title: "Invite",
-      message: "Join",
-      channels: ["email"],
-      payload: { email: "guest1@example.test", appointment_id: "appt-live" },
-    });
-    await notify({
-      userId: null,
-      role: "guest",
-      eventType: "appointment_invite",
-      title: "Invite",
-      message: "Join",
-      channels: ["email"],
-      payload: { email: "guest2@example.test", appointment_id: "appt-live" },
+    await withRequest(async () => {
+      await notify({
+        userId: null,
+        role: "guest",
+        eventType: "appointment_invite",
+        title: "Invite",
+        message: "Join",
+        channels: ["email"],
+        payload: { email: "guest1@example.test", appointment_id: "appt-live" },
+      });
+      await notify({
+        userId: null,
+        role: "guest",
+        eventType: "appointment_invite",
+        title: "Invite",
+        message: "Join",
+        channels: ["email"],
+        payload: { email: "guest2@example.test", appointment_id: "appt-live" },
+      });
     });
 
     await flushAfter();

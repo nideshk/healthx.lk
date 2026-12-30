@@ -16,6 +16,7 @@ import {
   IN_APP_BATCH_SIZE,
   PENDING_SCAN_LIMIT,
   SMS_BATCH_SIZE,
+  TIME_SENSITIVE_BOOKING_EVENT_TYPES,
   ZohoAccountBlockedError,
   estimatedEmailCost,
   isZohoAccountBlock,
@@ -126,17 +127,45 @@ async function claimOne(id: string): Promise<NotificationRow | null> {
   return ((data || [])[0] as NotificationRow | undefined) ?? null;
 }
 
-async function fetchPendingDue(nowIso: string): Promise<NotificationRow[]> {
-  const { data, error } = await supabaseAdmin
+const TIME_SENSITIVE_EVENT_TYPES = [...TIME_SENSITIVE_BOOKING_EVENT_TYPES];
+
+async function fetchPendingDue(
+  nowIso: string,
+  eventTypes?: string[],
+): Promise<NotificationRow[]> {
+  let query = supabaseAdmin
     .from("notifications")
     .select("*")
     .eq("status", "pending")
     .lte("scheduled_at", nowIso)
-    .in("channel", ["email", "sms", "in_app"])
+    .in("channel", ["email", "sms", "in_app"]);
+
+  if (eventTypes && eventTypes.length > 0) {
+    query = query.in("event_type", eventTypes);
+  }
+
+  const { data, error } = await query
     .order("scheduled_at", { ascending: true })
     .limit(PENDING_SCAN_LIMIT);
   if (error) throw error;
   return (data || []) as NotificationRow[];
+}
+
+function mergePendingRows(...groups: NotificationRow[][]): NotificationRow[] {
+  const seen = new Set<string>();
+  const merged: NotificationRow[] = [];
+  for (const group of groups) {
+    for (const row of group) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      merged.push(row);
+    }
+  }
+  return merged;
+}
+
+function isTimeSensitiveRow(row: NotificationRow): boolean {
+  return Boolean(row.event_type && TIME_SENSITIVE_BOOKING_EVENT_TYPES.has(row.event_type));
 }
 
 async function fetchPendingByIds(ids: string[]): Promise<NotificationRow[]> {
@@ -524,7 +553,7 @@ async function deliverIdsSequentially(
 
 async function skipStalePending(now: Date): Promise<void> {
   for (let pass = 0; pass < 5; pass++) {
-    const pending = await fetchPendingDue(now.toISOString());
+    const pending = await fetchPendingDue(now.toISOString(), TIME_SENSITIVE_EVENT_TYPES);
     const outbound = pending.filter((row) => row.channel === "email" || row.channel === "sms");
     if (outbound.length === 0) return;
     const { skippable } = await partitionSkippable(outbound, now);
@@ -589,16 +618,20 @@ function affordableIds(
 }
 
 export async function processImmediateQueue(state: ImmediateSendState) {
-  const ids = state.ids.splice(0, state.ids.length);
-  if (ids.length === 0) return;
-
   const budget = {
     emailsSent: state.emailsSent,
     emailCap: IMMEDIATE_EMAIL_CAP,
     blocked: state.blocked,
     stopAllOnBlock: true,
   };
-  await processNotificationIds(ids, budget);
+
+  while (state.ids.length > 0 && !budget.blocked && budget.emailsSent < budget.emailCap) {
+    const ids = state.ids.splice(0, state.ids.length);
+    await processNotificationIds(ids, budget);
+    state.emailsSent = budget.emailsSent;
+    state.blocked = budget.blocked;
+  }
+
   state.emailsSent = budget.emailsSent;
   state.blocked = budget.blocked;
 }
@@ -607,13 +640,26 @@ export async function processNotifications() {
   const now = new Date();
   await skipStalePending(now);
 
-  const pending = await fetchPendingDue(now.toISOString());
+  const bookingPending = await fetchPendingDue(now.toISOString(), TIME_SENSITIVE_EVENT_TYPES);
+  const scannedPending = await fetchPendingDue(now.toISOString());
+  const pending = mergePendingRows(bookingPending, scannedPending);
   const { skippable, keep } = await partitionSkippable(pending, now);
   await markSkippable(skippable);
 
-  const emails = keep.filter((row) => row.channel === "email");
-  const sms = keep.filter((row) => row.channel === "sms").slice(0, SMS_BATCH_SIZE);
-  const inApp = keep.filter((row) => row.channel === "in_app").slice(0, IN_APP_BATCH_SIZE);
+  const bookingKeep = keep.filter(isTimeSensitiveRow);
+  const otherKeep = keep.filter((row) => !isTimeSensitiveRow(row));
+  const emails = [
+    ...bookingKeep.filter((row) => row.channel === "email"),
+    ...otherKeep.filter((row) => row.channel === "email"),
+  ];
+  const sms = [
+    ...bookingKeep.filter((row) => row.channel === "sms"),
+    ...otherKeep.filter((row) => row.channel === "sms"),
+  ].slice(0, SMS_BATCH_SIZE);
+  const inApp = [
+    ...bookingKeep.filter((row) => row.channel === "in_app"),
+    ...otherKeep.filter((row) => row.channel === "in_app"),
+  ].slice(0, IN_APP_BATCH_SIZE);
 
   const budget: SendBudget = {
     emailsSent: 0,

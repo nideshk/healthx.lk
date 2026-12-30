@@ -1,4 +1,4 @@
-import { AsyncLocalStorage } from "node:async_hooks";
+import { workAsyncStorage } from "next/dist/server/app-render/work-async-storage.external";
 
 export type ImmediateSendState = {
   ids: string[];
@@ -7,27 +7,24 @@ export type ImmediateSendState = {
   blocked: boolean;
 };
 
-const storage = new AsyncLocalStorage<ImmediateSendState>();
-let testState: ImmediateSendState | null = null;
+const states = new WeakMap<object, ImmediateSendState>();
 
 function emptyState(): ImmediateSendState {
   return { ids: [], scheduled: false, emailsSent: 0, blocked: false };
 }
 
-export function getImmediateSendState(): ImmediateSendState {
-  if (process.env.VITEST) {
-    if (!testState) testState = emptyState();
-    return testState;
-  }
+/**
+ * Per-request immediate-send state, keyed on Next's request work store.
+ * Returns null when there is no request context so callers can leave rows pending.
+ */
+export function getImmediateSendState(): ImmediateSendState | null {
+  const store = workAsyncStorage.getStore();
+  if (!store) return null;
 
-  const existing = storage.getStore();
+  const existing = states.get(store);
   if (existing) return existing;
 
   const created = emptyState();
-  storage.enterWith(created);
+  states.set(store, created);
   return created;
-}
-
-export function resetImmediateSendStateForTests() {
-  testState = emptyState();
 }
