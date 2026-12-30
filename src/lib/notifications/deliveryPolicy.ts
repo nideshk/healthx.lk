@@ -1,18 +1,26 @@
 export const STALE_AFTER_MS = 24 * 60 * 60 * 1000;
 export const EMAIL_BATCH_SIZE = 8;
+export const IMMEDIATE_EMAIL_CAP = 8;
 export const SMS_BATCH_SIZE = 10;
 export const IN_APP_BATCH_SIZE = 20;
 export const PENDING_SCAN_LIMIT = 100;
 
 const OUTBOUND_CHANNELS = new Set(["email", "sms"]);
 
-/** Join / pay / reminder messages that are useless after the visit is over or called off. */
-export const PRE_VISIT_EVENT_TYPES = new Set([
+/** Time-sensitive pre-visit messages. These are the only types that auto-expire. */
+export const TIME_SENSITIVE_BOOKING_EVENT_TYPES = new Set([
   "appointment_confirmed",
   "appointment_created",
   "appointment_reminder",
   "appointment_invite",
   "appointment_rescheduled",
+]);
+
+/** Booking-related types eligible for immediate send after notify(). */
+export const IMMEDIATE_BOOKING_EVENT_TYPES = new Set([
+  ...TIME_SENSITIVE_BOOKING_EVENT_TYPES,
+  "appointment_cancelled",
+  "appointment_resend",
 ]);
 
 const CANCELLED_STATUSES = new Set([
@@ -42,10 +50,19 @@ export type NotificationRow = {
   message?: string | null;
 };
 
-export function isPreviewDeployment(
+export type SkipReason =
+  | "older_than_24h"
+  | "appointment_cancelled"
+  | "appointment_past";
+
+export function isImmediateSendEnabled(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  return env.VERCEL_ENV === "preview";
+  return env.VERCEL_ENV === "production";
+}
+
+export function isImmediateBookingEvent(eventType: string | null | undefined): boolean {
+  return Boolean(eventType && IMMEDIATE_BOOKING_EVENT_TYPES.has(eventType));
 }
 
 export function dueAt(row: NotificationRow): Date | null {
@@ -61,8 +78,15 @@ export function isDue(row: NotificationRow, now: Date): boolean {
   return due.getTime() <= now.getTime();
 }
 
+export function isTimeSensitiveBookingEvent(
+  eventType: string | null | undefined,
+): boolean {
+  return Boolean(eventType && TIME_SENSITIVE_BOOKING_EVENT_TYPES.has(eventType));
+}
+
 export function isStaleOutbound(row: NotificationRow, now: Date): boolean {
   if (!OUTBOUND_CHANNELS.has(row.channel)) return false;
+  if (!isTimeSensitiveBookingEvent(row.event_type)) return false;
   const due = dueAt(row);
   if (!due) return false;
   return now.getTime() - due.getTime() > STALE_AFTER_MS;
@@ -88,25 +112,25 @@ export function isPastAppointment(
   return end.getTime() < now.getTime();
 }
 
-export function isObsoletePreVisitMessage(
+export function skipReasonForOutbound(
   row: NotificationRow,
   appointment: AppointmentSnapshot | undefined,
   now: Date,
-): boolean {
-  if (!OUTBOUND_CHANNELS.has(row.channel)) return false;
-  if (!row.event_type || !PRE_VISIT_EVENT_TYPES.has(row.event_type)) {
-    return false;
-  }
-  if (!appointment) return false;
-  if (isCancelledAppointment(appointment)) return true;
+): SkipReason | null {
+  if (!OUTBOUND_CHANNELS.has(row.channel)) return null;
+  if (isStaleOutbound(row, now)) return "older_than_24h";
+  if (!isTimeSensitiveBookingEvent(row.event_type) || !appointment) return null;
+  if (isCancelledAppointment(appointment)) return "appointment_cancelled";
   if (row.event_type === "appointment_reminder") {
     const startRaw = appointment.starts_at;
-    if (!startRaw) return isPastAppointment(appointment, now);
+    if (!startRaw) {
+      return isPastAppointment(appointment, now) ? "appointment_past" : null;
+    }
     const start = new Date(startRaw);
-    if (Number.isNaN(start.getTime())) return false;
-    return start.getTime() <= now.getTime();
+    if (Number.isNaN(start.getTime())) return null;
+    return start.getTime() <= now.getTime() ? "appointment_past" : null;
   }
-  return isPastAppointment(appointment, now);
+  return isPastAppointment(appointment, now) ? "appointment_past" : null;
 }
 
 export function shouldSkipOutbound(
@@ -114,7 +138,33 @@ export function shouldSkipOutbound(
   appointment: AppointmentSnapshot | undefined,
   now: Date,
 ): boolean {
-  return isStaleOutbound(row, now) || isObsoletePreVisitMessage(row, appointment, now);
+  return skipReasonForOutbound(row, appointment, now) != null;
+}
+
+export function estimatedEmailCost(row: NotificationRow): number {
+  if (row.channel !== "email") return 0;
+  return row.event_type === "appointment_confirmed" ? 3 : 1;
+}
+
+const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
+const PHONE_RE = /\+?\d[\d\s().-]{7,}\d/g;
+
+export function redactContactDetails(value: unknown): string {
+  const text =
+    value instanceof Error
+      ? `${value.name}: ${value.message}`
+      : typeof value === "string"
+        ? value
+        : safeStringify(value);
+  return text.replace(EMAIL_RE, "[redacted-email]").replace(PHONE_RE, "[redacted-phone]");
+}
+
+function safeStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
 }
 
 export function isZohoAccountBlock(err: unknown): boolean {

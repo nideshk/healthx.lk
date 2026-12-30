@@ -44,11 +44,13 @@ import {
   processNotifications,
 } from "../src/workers/notificationWorker";
 import {
-  isObsoletePreVisitMessage,
   isStaleOutbound,
   isZohoAccountBlock,
+  redactContactDetails,
   shouldSkipOutbound,
+  skipReasonForOutbound,
 } from "../src/lib/notifications/deliveryPolicy";
+import { resetImmediateSendStateForTests } from "../src/lib/notifications/immediateSendQueue";
 
 let db: MemoryDb = createMemoryDb();
 
@@ -63,6 +65,16 @@ function hoursAgo(hours: number) {
 
 function hoursFromNow(hours: number) {
   return new Date(Date.now() + hours * 60 * 60 * 1000).toISOString();
+}
+
+function loggedText() {
+  return [
+    ...(console.log as any).mock.calls,
+    ...(console.error as any).mock.calls,
+  ]
+    .flat()
+    .map((value) => (typeof value === "string" ? value : JSON.stringify(value)))
+    .join(" ");
 }
 
 beforeEach(() => {
@@ -106,17 +118,18 @@ beforeEach(() => {
   state.db = db;
   state.client = createMemorySupabase(db);
   afterCallbacks.length = 0;
+  resetImmediateSendStateForTests();
   sendEmail.mockReset();
   sendEmail.mockResolvedValue({});
   sendSMS.mockReset();
   sendSMS.mockResolvedValue({});
-  delete process.env.VERCEL_ENV;
+  process.env.VERCEL_ENV = "production";
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.spyOn(console, "log").mockImplementation(() => {});
 });
 
 afterEach(() => {
-  vi.unstubAllEnvs();
+  delete process.env.VERCEL_ENV;
 });
 
 describe("immediate notification send", () => {
@@ -180,7 +193,7 @@ describe("immediate notification send", () => {
     expect(sendEmail.mock.calls.every((call) => call[0]?.to !== "old@example.test")).toBe(true);
   });
 
-  it("does not send from Vercel preview deployments", async () => {
+  it("sends immediately only when VERCEL_ENV is production", async () => {
     process.env.VERCEL_ENV = "preview";
 
     await notify({
@@ -202,6 +215,22 @@ describe("immediate notification send", () => {
     expect(db.notifications[0].status).toBe("pending");
   });
 
+  it("leaves login emails for the scheduler", async () => {
+    await notify({
+      userId: "user-1",
+      role: "patient",
+      eventType: "auth.login",
+      title: "New Login Detected",
+      message: "Signed in",
+      channels: ["email"],
+      payload: { email: "patient@example.test" },
+    });
+
+    expect(afterCallbacks).toHaveLength(0);
+    expect(db.notifications[0].status).toBe("pending");
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+
   it("leaves future scheduled rows pending", async () => {
     await notify({
       userId: "user-1",
@@ -221,6 +250,96 @@ describe("immediate notification send", () => {
     await processNotifications();
     expect(sendEmail).not.toHaveBeenCalled();
     expect(db.notifications[0].status).toBe("pending");
+  });
+
+  it("shares one sequential email cap across multiple notify() calls", async () => {
+    for (let i = 0; i < 9; i++) {
+      await notify({
+        userId: null,
+        role: "guest",
+        eventType: "appointment_invite",
+        title: "Invite",
+        message: "Join",
+        channels: ["email"],
+        payload: {
+          email: `guest${i}@example.test`,
+          appointment_id: "appt-live",
+        },
+      });
+    }
+
+    expect(afterCallbacks).toHaveLength(1);
+    await flushAfter();
+
+    expect(sendEmail).toHaveBeenCalledTimes(8);
+    expect(db.notifications.filter((row) => row.status === "sent")).toHaveLength(8);
+    expect(db.notifications.filter((row) => row.status === "pending")).toHaveLength(1);
+  });
+
+  it("counts confirmation copies toward the immediate email cap", async () => {
+    for (let i = 0; i < 3; i++) {
+      await notify({
+        userId: "user-1",
+        role: "patient",
+        eventType: "appointment_confirmed",
+        title: "Appointment Confirmed",
+        message: "Confirmed",
+        channels: ["email"],
+        payload: {
+          email: "patient@example.test",
+          appointment_id: "appt-live",
+        },
+      });
+    }
+
+    await flushAfter();
+
+    expect(sendEmail).toHaveBeenCalledTimes(6);
+    expect(db.notifications.filter((row) => row.status === "sent")).toHaveLength(2);
+    expect(db.notifications.filter((row) => row.status === "pending")).toHaveLength(1);
+  });
+
+  it("claims only the row about to be sent", async () => {
+    db.notifications.push(
+      {
+        id: "invite-a",
+        channel: "email",
+        status: "pending",
+        event_type: "appointment_invite",
+        scheduled_at: new Date().toISOString(),
+        created_at: new Date().toISOString(),
+        title: "Invite",
+        message: "Join",
+        payload: { email: "a@example.test", appointment_id: "appt-live" },
+      },
+      {
+        id: "invite-b",
+        channel: "email",
+        status: "pending",
+        event_type: "appointment_invite",
+        scheduled_at: new Date().toISOString(),
+        created_at: new Date().toISOString(),
+        title: "Invite",
+        message: "Join",
+        payload: { email: "b@example.test", appointment_id: "appt-live" },
+      },
+    );
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    sendEmail.mockImplementation(async () => {
+      await gate;
+      return {};
+    });
+
+    const run = processNotificationIds(["invite-a", "invite-b"]);
+    await vi.waitFor(() => expect(sendEmail).toHaveBeenCalled());
+    expect(db.notifications.find((row) => row.id === "invite-a")?.status).toBe("processing");
+    expect(db.notifications.find((row) => row.id === "invite-b")?.status).toBe("pending");
+    release();
+    await run;
   });
 });
 
@@ -266,7 +385,7 @@ describe("no double send", () => {
 
 describe("booking unaffected by send failure", () => {
   it("resolves notify() even when immediate sending fails", async () => {
-    sendEmail.mockRejectedValue(new Error("smtp down"));
+    sendEmail.mockRejectedValue(new Error("smtp down for patient@example.test"));
 
     await expect(
       notify({
@@ -285,14 +404,15 @@ describe("booking unaffected by send failure", () => {
 
     await expect(flushAfter()).resolves.toBeUndefined();
     expect(db.notifications[0].status).toBe("failed");
+    expect(loggedText()).not.toContain("patient@example.test");
   });
 });
 
 describe("stale skip rules", () => {
-  it("marks email and SMS older than 24 hours as failed without sending", async () => {
+  it("expires only time-sensitive booking email and SMS older than 24 hours", async () => {
     db.notifications.push(
       {
-        id: "old-email",
+        id: "old-welcome",
         channel: "email",
         status: "pending",
         event_type: "WELCOME",
@@ -312,13 +432,28 @@ describe("stale skip rules", () => {
         message: "Confirmed",
         payload: { phone: "+94000000000", appointment_id: "appt-live" },
       },
+      {
+        id: "old-follow-up",
+        channel: "email",
+        status: "pending",
+        event_type: "follow_up_reminder",
+        scheduled_at: hoursAgo(30),
+        created_at: hoursAgo(30),
+        title: "Follow-up Reminder",
+        message: "Please follow up",
+        payload: { email: "patient@example.test" },
+      },
     );
 
     await processNotifications();
 
-    expect(sendEmail).not.toHaveBeenCalled();
+    expect(db.notifications.find((row) => row.id === "old-welcome")?.status).toBe("sent");
+    expect(db.notifications.find((row) => row.id === "old-follow-up")?.status).toBe("sent");
+    expect(db.notifications.find((row) => row.id === "old-sms")?.status).toBe("failed");
     expect(sendSMS).not.toHaveBeenCalled();
-    expect(db.notifications.map((row) => row.status)).toEqual(["failed", "failed"]);
+    expect(loggedText()).toContain("old-sms");
+    expect(loggedText()).toContain("older_than_24h");
+    expect(loggedText()).not.toContain("+94000000000");
   });
 
   it("skips pre-visit messages for past or cancelled appointments", async () => {
@@ -351,17 +486,20 @@ describe("stale skip rules", () => {
     expect(sendEmail).not.toHaveBeenCalled();
     expect(sendSMS).not.toHaveBeenCalled();
     expect(db.notifications.every((row) => row.status === "failed")).toBe(true);
+    expect(loggedText()).toContain("appointment_past");
+    expect(loggedText()).toContain("appointment_cancelled");
+    expect(loggedText()).not.toContain("patient@example.test");
   });
 
-  it("still sends cancellation, follow-up, resend, prescription, and payment messages", async () => {
+  it("still sends cancellation, follow-up, resend, prescription, payment, and unknown types", async () => {
     db.notifications.push(
       {
         id: "cancel-notice",
         channel: "email",
         status: "pending",
         event_type: "appointment_cancelled",
-        scheduled_at: hoursAgo(1),
-        created_at: hoursAgo(1),
+        scheduled_at: hoursAgo(30),
+        created_at: hoursAgo(30),
         title: "Appointment Cancelled",
         message: "Cancelled",
         payload: { email: "patient@example.test", appointment_id: "appt-cancelled" },
@@ -371,8 +509,8 @@ describe("stale skip rules", () => {
         channel: "email",
         status: "pending",
         event_type: "follow_up_reminder",
-        scheduled_at: hoursAgo(1),
-        created_at: hoursAgo(1),
+        scheduled_at: hoursAgo(30),
+        created_at: hoursAgo(30),
         title: "Follow-up Reminder",
         message: "Please follow up",
         payload: { email: "patient@example.test", appointment_id: "appt-past" },
@@ -393,8 +531,8 @@ describe("stale skip rules", () => {
         channel: "email",
         status: "pending",
         event_type: "prescription_uploaded",
-        scheduled_at: hoursAgo(1),
-        created_at: hoursAgo(1),
+        scheduled_at: hoursAgo(30),
+        created_at: hoursAgo(30),
         title: "Prescription",
         message: "Ready",
         payload: { email: "patient@example.test", appointment_id: "appt-past" },
@@ -404,17 +542,28 @@ describe("stale skip rules", () => {
         channel: "email",
         status: "pending",
         event_type: "payment_success",
-        scheduled_at: hoursAgo(1),
-        created_at: hoursAgo(1),
+        scheduled_at: hoursAgo(30),
+        created_at: hoursAgo(30),
         title: "Payment",
         message: "Paid",
         payload: { email: "patient@example.test", appointment_id: "appt-cancelled" },
+      },
+      {
+        id: "unknown",
+        channel: "email",
+        status: "pending",
+        event_type: "custom_unknown_event",
+        scheduled_at: hoursAgo(40),
+        created_at: hoursAgo(40),
+        title: "Notice",
+        message: "Hello",
+        payload: { email: "patient@example.test" },
       },
     );
 
     await processNotifications();
 
-    expect(sendEmail).toHaveBeenCalledTimes(5);
+    expect(sendEmail).toHaveBeenCalledTimes(6);
     expect(db.notifications.every((row) => row.status === "sent")).toBe(true);
   });
 
@@ -425,6 +574,7 @@ describe("stale skip rules", () => {
         {
           id: "1",
           channel: "email",
+          event_type: "appointment_confirmed",
           scheduled_at: hoursAgo(25),
         },
         now,
@@ -433,20 +583,32 @@ describe("stale skip rules", () => {
     expect(
       isStaleOutbound(
         {
-          id: "2",
-          channel: "in_app",
+          id: "1b",
+          channel: "email",
+          event_type: "WELCOME",
           scheduled_at: hoursAgo(25),
         },
         now,
       ),
     ).toBe(false);
     expect(
-      isObsoletePreVisitMessage(
+      isStaleOutbound(
+        {
+          id: "2",
+          channel: "in_app",
+          event_type: "appointment_confirmed",
+          scheduled_at: hoursAgo(25),
+        },
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      skipReasonForOutbound(
         { id: "3", channel: "email", event_type: "appointment_cancelled" },
         { id: "appt-cancelled", status: "cancelled", ends_at: hoursFromNow(1) },
         now,
       ),
-    ).toBe(false);
+    ).toBeNull();
     expect(
       shouldSkipOutbound(
         { id: "4", channel: "email", event_type: "appointment_invite" },
@@ -565,6 +727,75 @@ describe("Zoho account block", () => {
       true,
     );
   });
+
+  it("stops further immediate sends in the same request after a Zoho block", async () => {
+    sendEmail.mockRejectedValue({
+      responseCode: 550,
+      response: "550 5.4.6 Unusual sending activity detected",
+    });
+
+    await notify({
+      userId: null,
+      role: "guest",
+      eventType: "appointment_invite",
+      title: "Invite",
+      message: "Join",
+      channels: ["email"],
+      payload: { email: "guest1@example.test", appointment_id: "appt-live" },
+    });
+    await notify({
+      userId: null,
+      role: "guest",
+      eventType: "appointment_invite",
+      title: "Invite",
+      message: "Join",
+      channels: ["email"],
+      payload: { email: "guest2@example.test", appointment_id: "appt-live" },
+    });
+
+    await flushAfter();
+
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+    expect(db.notifications.every((row) => row.status === "pending")).toBe(true);
+  });
+
+  it("does not resend the patient email when a doctor copy hits the Zoho block", async () => {
+    db.notifications.push({
+      id: "confirm-copy",
+      channel: "email",
+      status: "pending",
+      event_type: "appointment_confirmed",
+      scheduled_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      title: "Appointment Confirmed",
+      message: "Confirmed",
+      payload: {
+        email: "patient@example.test",
+        appointment_id: "appt-live",
+      },
+    });
+
+    sendEmail.mockImplementation(async (params) => {
+      if (params.to === "doctor@example.test") {
+        throw {
+          responseCode: 550,
+          response: "550 5.4.6 Unusual sending activity detected for doctor@example.test",
+        };
+      }
+      return {};
+    });
+
+    await processNotifications();
+
+    const patientSends = sendEmail.mock.calls.filter(
+      (call) => call[0]?.to === "patient@example.test",
+    );
+    expect(patientSends).toHaveLength(1);
+    expect(db.notifications[0].status).toBe("sent");
+    expect(loggedText()).toContain("practitioner");
+    expect(loggedText()).not.toContain("doctor@example.test");
+    expect(loggedText()).not.toContain("patient@example.test");
+  });
 });
 
 describe("secret logging", () => {
@@ -586,15 +817,13 @@ describe("secret logging", () => {
 
     await processNotifications();
 
-    const logged = [
-      ...(console.log as any).mock.calls,
-      ...(console.error as any).mock.calls,
-    ]
-      .flat()
-      .map((value) => String(value));
-    expect(logged.some((line) => /magic link/i.test(line) && /example\.test\/continue/.test(line))).toBe(
-      false,
+    expect(loggedText()).not.toContain("https://example.test/continue");
+  });
+
+  it("redacts recipient addresses from SMTP errors", () => {
+    expect(redactContactDetails(new Error("bounce for patient@example.test"))).toContain(
+      "[redacted-email]",
     );
-    expect(logged.join(" ")).not.toContain("https://example.test/continue");
+    expect(redactContactDetails("Twilio failed to +94000000000")).toContain("[redacted-phone]");
   });
 });

@@ -1,6 +1,11 @@
 import { after } from "next/server";
 import { supabaseAdmin } from "@/lib/supabaseAdmin";
-import { isDue, isPreviewDeployment } from "@/lib/notifications/deliveryPolicy";
+import {
+  isDue,
+  isImmediateBookingEvent,
+  isImmediateSendEnabled,
+} from "@/lib/notifications/deliveryPolicy";
+import { getImmediateSendState } from "@/lib/notifications/immediateSendQueue";
 
 type NotifyInput = {
   userId: string | null;
@@ -13,13 +18,19 @@ type NotifyInput = {
   scheduledAt?: string;
 };
 
-function scheduleImmediateSend(ids: string[]) {
+function scheduleImmediateSend(eventType: string, ids: string[]) {
   if (ids.length === 0) return;
-  if (isPreviewDeployment()) return;
+  if (!isImmediateSendEnabled()) return;
+  if (!isImmediateBookingEvent(eventType)) return;
+
+  const state = getImmediateSendState();
+  state.ids.push(...ids);
+  if (state.scheduled) return;
+  state.scheduled = true;
 
   const run = () =>
     import("@/workers/notificationWorker")
-      .then(({ processNotificationIds }) => processNotificationIds(ids))
+      .then(({ processImmediateQueue }) => processImmediateQueue(state))
       .catch((err) => {
         console.error("Immediate notification send failed", err);
       });
@@ -69,5 +80,5 @@ export async function notify({
     .map((row) => row.id)
     .filter(Boolean);
 
-  scheduleImmediateSend(dueIds);
+  scheduleImmediateSend(eventType, dueIds);
 }

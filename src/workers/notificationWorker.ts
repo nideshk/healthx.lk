@@ -12,15 +12,19 @@ import {
 import { meetingJoinUrl } from "@/lib/meetings/joinLink";
 import {
   EMAIL_BATCH_SIZE,
+  IMMEDIATE_EMAIL_CAP,
   IN_APP_BATCH_SIZE,
   PENDING_SCAN_LIMIT,
   SMS_BATCH_SIZE,
   ZohoAccountBlockedError,
+  estimatedEmailCost,
   isZohoAccountBlock,
-  shouldSkipOutbound,
+  redactContactDetails,
+  skipReasonForOutbound,
   type AppointmentSnapshot,
   type NotificationRow,
 } from "@/lib/notifications/deliveryPolicy";
+import type { ImmediateSendState } from "@/lib/notifications/immediateSendQueue";
 
 type AppointmentEmailData = {
   id: string;
@@ -32,6 +36,13 @@ type AppointmentEmailData = {
   practitionerEmail?: string;
   appointmentType: string;
   patientName: string;
+};
+
+type SendBudget = {
+  emailsSent: number;
+  emailCap: number;
+  blocked: boolean;
+  stopAllOnBlock: boolean;
 };
 
 async function sendEmailGuarded(params: {
@@ -72,40 +83,47 @@ async function loadAppointments(
   return map;
 }
 
-async function markFailed(ids: string[]) {
-  if (ids.length === 0) return;
+function logSkipped(row: NotificationRow, reason: string) {
+  console.log("Skipped notification", {
+    id: row.id,
+    event_type: row.event_type ?? null,
+    reason,
+  });
+}
+
+async function markFailed(rows: NotificationRow[], reason: string) {
+  if (rows.length === 0) return;
+  for (const row of rows) logSkipped(row, reason);
   const { error } = await supabaseAdmin
     .from("notifications")
     .update({ status: "failed" })
-    .in("id", ids)
+    .in("id", rows.map((row) => row.id))
     .eq("status", "pending");
   if (error) {
     console.error("Failed to mark stale notifications as failed", error);
   }
 }
 
-async function revertToPending(ids: string[]) {
-  if (ids.length === 0) return;
+async function revertToPending(id: string) {
   const { error } = await supabaseAdmin
     .from("notifications")
     .update({ status: "pending" })
-    .in("id", ids)
+    .eq("id", id)
     .eq("status", "processing");
   if (error) {
-    console.error("Failed to release unsent notifications", error);
+    console.error("Failed to release unsent notification", id, error);
   }
 }
 
-async function claimByIds(ids: string[]): Promise<NotificationRow[]> {
-  if (ids.length === 0) return [];
+async function claimOne(id: string): Promise<NotificationRow | null> {
   const { data, error } = await supabaseAdmin
     .from("notifications")
     .update({ status: "processing" })
-    .in("id", ids)
+    .eq("id", id)
     .eq("status", "pending")
     .select("*");
   if (error) throw error;
-  return (data || []) as NotificationRow[];
+  return ((data || [])[0] as NotificationRow | undefined) ?? null;
 }
 
 async function fetchPendingDue(nowIso: string): Promise<NotificationRow[]> {
@@ -140,22 +158,37 @@ function appointmentIdOf(row: NotificationRow): string | undefined {
 async function partitionSkippable(
   rows: NotificationRow[],
   now: Date,
-): Promise<{ skippable: NotificationRow[]; keep: NotificationRow[] }> {
+): Promise<{ skippable: Array<{ row: NotificationRow; reason: string }>; keep: NotificationRow[] }> {
   const appointmentIds = rows
     .map(appointmentIdOf)
     .filter((id): id is string => Boolean(id));
   const appointments = await loadAppointments(appointmentIds);
 
-  const skippable: NotificationRow[] = [];
+  const skippable: Array<{ row: NotificationRow; reason: string }> = [];
   const keep: NotificationRow[] = [];
   for (const row of rows) {
     const appointment = appointmentIdOf(row)
       ? appointments.get(appointmentIdOf(row)!)
       : undefined;
-    if (shouldSkipOutbound(row, appointment, now)) skippable.push(row);
+    const reason = skipReasonForOutbound(row, appointment, now);
+    if (reason) skippable.push({ row, reason });
     else keep.push(row);
   }
   return { skippable, keep };
+}
+
+async function markSkippable(
+  skippable: Array<{ row: NotificationRow; reason: string }>,
+) {
+  const byReason = new Map<string, NotificationRow[]>();
+  for (const item of skippable) {
+    const list = byReason.get(item.reason) ?? [];
+    list.push(item.row);
+    byReason.set(item.reason, list);
+  }
+  for (const [reason, rows] of byReason) {
+    await markFailed(rows, reason);
+  }
 }
 
 async function loadAppointmentEmailData(
@@ -306,7 +339,18 @@ async function buildEmailHtml(
   }
 }
 
-async function deliverClaimed(row: NotificationRow): Promise<{ blocked: boolean }> {
+async function sendCountedEmail(
+  budget: SendBudget,
+  params: { to: string; subject: string; html: string },
+) {
+  await sendEmailGuarded(params);
+  budget.emailsSent += 1;
+}
+
+async function deliverClaimed(
+  row: NotificationRow,
+  budget: SendBudget,
+): Promise<{ blocked: boolean }> {
   let blocked = false;
 
   if (row.channel === "email") {
@@ -317,7 +361,7 @@ async function deliverClaimed(row: NotificationRow): Promise<{ blocked: boolean 
     const appointmentData = await loadAppointmentEmailData(row);
     const html = await buildEmailHtml(row, appointmentData);
 
-    await sendEmailGuarded({
+    await sendCountedEmail(budget, {
       to: row.payload.email,
       subject: row.title || "Clinecxa Notification",
       html,
@@ -337,14 +381,25 @@ async function deliverClaimed(row: NotificationRow): Promise<{ blocked: boolean 
               meetingUrl: appointmentData.meetingUrl,
             },
           });
-          await sendEmailGuarded({
+          await sendCountedEmail(budget, {
             to: appointmentData.practitionerEmail,
             subject: `New Appointment Confirmed - Dr. ${appointmentData.practitionerName}`,
             html: practitionerHtml,
           });
         } catch (pErr) {
-          if (pErr instanceof ZohoAccountBlockedError) blocked = true;
-          else console.error("Failed to send practitioner confirmation email:", pErr);
+          if (pErr instanceof ZohoAccountBlockedError) {
+            blocked = true;
+            console.error("Lost confirmation copy", {
+              id: row.id,
+              event_type: row.event_type,
+              copy: "practitioner",
+            });
+          } else {
+            console.error(
+              "Failed to send practitioner confirmation email:",
+              redactContactDetails(pErr),
+            );
+          }
         }
       }
 
@@ -360,15 +415,32 @@ async function deliverClaimed(row: NotificationRow): Promise<{ blocked: boolean 
               appointmentType: appointmentData.appointmentType,
             },
           });
-          await sendEmailGuarded({
+          await sendCountedEmail(budget, {
             to: adminEmail,
             subject: `New Booking Confirmation Alert - Clinecxa`,
             html: adminHtml,
           });
         } catch (aErr) {
-          if (aErr instanceof ZohoAccountBlockedError) blocked = true;
-          else console.error("Failed to send admin confirmation email:", aErr);
+          if (aErr instanceof ZohoAccountBlockedError) {
+            blocked = true;
+            console.error("Lost confirmation copy", {
+              id: row.id,
+              event_type: row.event_type,
+              copy: "admin",
+            });
+          } else {
+            console.error(
+              "Failed to send admin confirmation email:",
+              redactContactDetails(aErr),
+            );
+          }
         }
+      } else if (appointmentData) {
+        console.error("Lost confirmation copy", {
+          id: row.id,
+          event_type: row.event_type,
+          copy: "admin",
+        });
       }
     }
   }
@@ -378,10 +450,14 @@ async function deliverClaimed(row: NotificationRow): Promise<{ blocked: boolean 
       throw new Error("Phone missing in payload");
     }
 
-    await sendSMS({
-      to: row.payload.phone,
-      body: row.message || "",
-    });
+    try {
+      await sendSMS({
+        to: row.payload.phone,
+        body: row.message || "",
+      });
+    } catch (smsErr) {
+      throw new Error(redactContactDetails(smsErr));
+    }
   }
 
   const { error: sentUpdateError } = await supabaseAdmin
@@ -411,53 +487,39 @@ async function markDeliveryFailed(row: NotificationRow, err: unknown) {
     console.error("Failed to mark notification as failed", row.id, failedUpdateError);
   }
 
-  console.error("Notification failed", row.id, err);
+  console.error("Notification failed", row.id, redactContactDetails(err));
 }
 
-type DeliverResult = {
-  emailBlocked: boolean;
-  unsentEmailIds: string[];
-};
-
-async function deliverClaimedRows(
-  rows: NotificationRow[],
-): Promise<DeliverResult> {
-  let emailBlocked = false;
-  const unsentEmailIds: string[] = [];
-
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i];
-    if (emailBlocked && row.channel === "email") {
-      unsentEmailIds.push(row.id);
-      continue;
+async function deliverIdsSequentially(
+  ids: string[],
+  budget: SendBudget,
+): Promise<void> {
+  for (const id of ids) {
+    if (budget.blocked && budget.stopAllOnBlock) return;
+    if (budget.blocked) {
+      const pending = (await fetchPendingByIds([id]))[0];
+      if (pending?.channel === "email") continue;
     }
+    if (budget.emailsSent >= budget.emailCap) {
+      const pending = (await fetchPendingByIds([id]))[0];
+      if (pending?.channel === "email") continue;
+    }
+
+    const claimed = await claimOne(id);
+    if (!claimed) continue;
 
     try {
-      const result = await deliverClaimed(row);
-      if (result.blocked) {
-        emailBlocked = true;
-        for (let j = i + 1; j < rows.length; j++) {
-          if (rows[j].channel === "email") unsentEmailIds.push(rows[j].id);
-        }
-      }
+      const result = await deliverClaimed(claimed, budget);
+      if (result.blocked) budget.blocked = true;
     } catch (err: any) {
       if (err instanceof ZohoAccountBlockedError) {
-        emailBlocked = true;
-        unsentEmailIds.push(row.id);
-        for (let j = i + 1; j < rows.length; j++) {
-          if (rows[j].channel === "email") unsentEmailIds.push(rows[j].id);
-        }
+        budget.blocked = true;
+        await revertToPending(claimed.id);
         continue;
       }
-      await markDeliveryFailed(row, err);
+      await markDeliveryFailed(claimed, err);
     }
   }
-
-  if (unsentEmailIds.length > 0) {
-    await revertToPending(unsentEmailIds);
-  }
-
-  return { emailBlocked, unsentEmailIds };
 }
 
 async function skipStalePending(now: Date): Promise<void> {
@@ -467,7 +529,7 @@ async function skipStalePending(now: Date): Promise<void> {
     if (outbound.length === 0) return;
     const { skippable } = await partitionSkippable(outbound, now);
     if (skippable.length === 0) return;
-    await markFailed(skippable.map((row) => row.id));
+    await markSkippable(skippable);
     if (skippable.length < outbound.length && pending.length < PENDING_SCAN_LIMIT) {
       return;
     }
@@ -478,7 +540,10 @@ async function skipStalePending(now: Date): Promise<void> {
  * Immediate path: send only the rows just inserted by notify().
  * Does not drain the rest of the pending queue.
  */
-export async function processNotificationIds(ids: string[]) {
+export async function processNotificationIds(
+  ids: string[],
+  budget?: SendBudget,
+) {
   const uniqueIds = [...new Set(ids.filter(Boolean))];
   if (uniqueIds.length === 0) return;
 
@@ -489,10 +554,53 @@ export async function processNotificationIds(ids: string[]) {
   });
 
   const { skippable, keep } = await partitionSkippable(pending, now);
-  await markFailed(skippable.map((row) => row.id));
+  await markSkippable(skippable);
 
-  const claimed = await claimByIds(keep.map((row) => row.id));
-  await deliverClaimedRows(claimed);
+  const sendBudget = budget ?? {
+    emailsSent: 0,
+    emailCap: IMMEDIATE_EMAIL_CAP,
+    blocked: false,
+    stopAllOnBlock: true,
+  };
+
+  await deliverIdsSequentially(affordableIds(uniqueIds, keep, sendBudget), sendBudget);
+}
+
+function affordableIds(
+  uniqueIds: string[],
+  keep: NotificationRow[],
+  budget: SendBudget,
+): string[] {
+  const ordered = uniqueIds
+    .map((id) => keep.find((row) => row.id === id))
+    .filter((row): row is NotificationRow => Boolean(row));
+
+  const affordable: string[] = [];
+  let reserved = budget.emailsSent;
+  for (const row of ordered) {
+    const cost = estimatedEmailCost(row);
+    if (row.channel === "email" && reserved + cost > budget.emailCap) {
+      continue;
+    }
+    reserved += cost;
+    affordable.push(row.id);
+  }
+  return affordable;
+}
+
+export async function processImmediateQueue(state: ImmediateSendState) {
+  const ids = state.ids.splice(0, state.ids.length);
+  if (ids.length === 0) return;
+
+  const budget = {
+    emailsSent: state.emailsSent,
+    emailCap: IMMEDIATE_EMAIL_CAP,
+    blocked: state.blocked,
+    stopAllOnBlock: true,
+  };
+  await processNotificationIds(ids, budget);
+  state.emailsSent = budget.emailsSent;
+  state.blocked = budget.blocked;
 }
 
 export async function processNotifications() {
@@ -501,18 +609,33 @@ export async function processNotifications() {
 
   const pending = await fetchPendingDue(now.toISOString());
   const { skippable, keep } = await partitionSkippable(pending, now);
-  await markFailed(skippable.map((row) => row.id));
+  await markSkippable(skippable);
 
-  const emails = keep.filter((row) => row.channel === "email").slice(0, EMAIL_BATCH_SIZE);
+  const emails = keep.filter((row) => row.channel === "email");
   const sms = keep.filter((row) => row.channel === "sms").slice(0, SMS_BATCH_SIZE);
   const inApp = keep.filter((row) => row.channel === "in_app").slice(0, IN_APP_BATCH_SIZE);
 
-  const claimedEmails = await claimByIds(emails.map((row) => row.id));
-  await deliverClaimedRows(claimedEmails);
+  const budget: SendBudget = {
+    emailsSent: 0,
+    emailCap: EMAIL_BATCH_SIZE,
+    blocked: false,
+    stopAllOnBlock: false,
+  };
 
-  const claimedSms = await claimByIds(sms.map((row) => row.id));
-  await deliverClaimedRows(claimedSms);
-
-  const claimedInApp = await claimByIds(inApp.map((row) => row.id));
-  await deliverClaimedRows(claimedInApp);
+  await deliverIdsSequentially(
+    affordableIds(
+      emails.map((row) => row.id),
+      emails,
+      budget,
+    ),
+    budget,
+  );
+  await deliverIdsSequentially(
+    sms.map((row) => row.id),
+    budget,
+  );
+  await deliverIdsSequentially(
+    inApp.map((row) => row.id),
+    budget,
+  );
 }
