@@ -15,6 +15,7 @@ import {
   IMMEDIATE_EMAIL_CAP,
   IN_APP_BATCH_SIZE,
   PENDING_SCAN_LIMIT,
+  PRIORITY_QUERY_EVENT_TYPES,
   SMS_BATCH_SIZE,
   TIME_SENSITIVE_BOOKING_EVENT_TYPES,
   ZohoAccountBlockedError,
@@ -127,11 +128,9 @@ async function claimOne(id: string): Promise<NotificationRow | null> {
   return ((data || [])[0] as NotificationRow | undefined) ?? null;
 }
 
-const TIME_SENSITIVE_EVENT_TYPES = [...TIME_SENSITIVE_BOOKING_EVENT_TYPES];
-
 async function fetchPendingDue(
   nowIso: string,
-  eventTypes?: string[],
+  eventTypes?: readonly string[],
 ): Promise<NotificationRow[]> {
   let query = supabaseAdmin
     .from("notifications")
@@ -141,7 +140,7 @@ async function fetchPendingDue(
     .in("channel", ["email", "sms", "in_app"]);
 
   if (eventTypes && eventTypes.length > 0) {
-    query = query.in("event_type", eventTypes);
+    query = query.in("event_type", [...eventTypes]);
   }
 
   const { data, error } = await query
@@ -166,6 +165,17 @@ function mergePendingRows(...groups: NotificationRow[][]): NotificationRow[] {
 
 function isTimeSensitiveRow(row: NotificationRow): boolean {
   return Boolean(row.event_type && TIME_SENSITIVE_BOOKING_EVENT_TYPES.has(row.event_type));
+}
+
+async function fetchScheduledPending(nowIso: string): Promise<NotificationRow[]> {
+  try {
+    const bookingPending = await fetchPendingDue(nowIso, PRIORITY_QUERY_EVENT_TYPES);
+    const scannedPending = await fetchPendingDue(nowIso);
+    return mergePendingRows(bookingPending, scannedPending);
+  } catch (err) {
+    console.error("Priority notification query failed", err);
+    return fetchPendingDue(nowIso);
+  }
 }
 
 async function fetchPendingByIds(ids: string[]): Promise<NotificationRow[]> {
@@ -553,7 +563,7 @@ async function deliverIdsSequentially(
 
 async function skipStalePending(now: Date): Promise<void> {
   for (let pass = 0; pass < 5; pass++) {
-    const pending = await fetchPendingDue(now.toISOString(), TIME_SENSITIVE_EVENT_TYPES);
+    const pending = await fetchScheduledPending(now.toISOString());
     const outbound = pending.filter((row) => row.channel === "email" || row.channel === "sms");
     if (outbound.length === 0) return;
     const { skippable } = await partitionSkippable(outbound, now);
@@ -640,9 +650,7 @@ export async function processNotifications() {
   const now = new Date();
   await skipStalePending(now);
 
-  const bookingPending = await fetchPendingDue(now.toISOString(), TIME_SENSITIVE_EVENT_TYPES);
-  const scannedPending = await fetchPendingDue(now.toISOString());
-  const pending = mergePendingRows(bookingPending, scannedPending);
+  const pending = await fetchScheduledPending(now.toISOString());
   const { skippable, keep } = await partitionSkippable(pending, now);
   await markSkippable(skippable);
 

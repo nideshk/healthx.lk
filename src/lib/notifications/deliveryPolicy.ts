@@ -16,6 +16,17 @@ export const TIME_SENSITIVE_BOOKING_EVENT_TYPES = new Set([
   "appointment_rescheduled",
 ]);
 
+/**
+ * Event types the current app actually writes. Used only in database filters.
+ * appointment_reminder and appointment_rescheduled stay out of SQL IN lists
+ * because they may be absent from a Postgres enum.
+ */
+export const PRIORITY_QUERY_EVENT_TYPES = [
+  "appointment_confirmed",
+  "appointment_created",
+  "appointment_invite",
+] as const;
+
 /** Booking-related types eligible for immediate send after notify(). */
 export const IMMEDIATE_BOOKING_EVENT_TYPES = new Set([
   ...TIME_SENSITIVE_BOOKING_EVENT_TYPES,

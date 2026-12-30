@@ -14,6 +14,8 @@ export type MemoryDb = {
   appointment_type: Row[];
   nextId: number;
   failFailedStatusUpdate?: boolean;
+  failEventTypeFilter?: boolean;
+  eventTypeFilters?: unknown[][];
 };
 
 function matches(row: Row, filters: Filter[]): boolean {
@@ -45,6 +47,7 @@ export function createMemoryDb(seed?: Partial<MemoryDb>): MemoryDb {
       ? seed.appointment_type.map((row) => ({ ...row }))
       : [],
     nextId: 1,
+    eventTypeFilters: [],
   };
 }
 
@@ -87,6 +90,13 @@ export function createMemorySupabase(db: MemoryDb) {
       }
 
       const matched = rows.filter((row) => matches(row, filters));
+
+      if (
+        db.failEventTypeFilter &&
+        filters.some((filter) => filter.type === "in" && filter.column === "event_type")
+      ) {
+        return { data: null, error: { message: "invalid input value for enum notification_event_type" } };
+      }
 
       if (action === "update") {
         if (db.failFailedStatusUpdate && updateValues.status === "failed") {
@@ -141,6 +151,10 @@ export function createMemorySupabase(db: MemoryDb) {
       },
       in(column: string, values: unknown[]) {
         filters.push({ type: "in", column, values });
+        if (column === "event_type") {
+          db.eventTypeFilters = db.eventTypeFilters ?? [];
+          db.eventTypeFilters.push(values);
+        }
         return builder;
       },
       lte(column: string, value: unknown) {

@@ -786,6 +786,53 @@ describe("batch limit and priority", () => {
     expect(db.notifications.filter((row) => row.status === "pending")).toHaveLength(4);
   });
 
+  it("does not put unused event types in the priority database filter", async () => {
+    db.notifications.push({
+      id: "fresh-confirm",
+      channel: "email",
+      status: "pending",
+      event_type: "appointment_confirmed",
+      scheduled_at: hoursAgo(0.1),
+      created_at: hoursAgo(0.1),
+      title: "Appointment Confirmed",
+      message: "Confirmed",
+      payload: {
+        email: "patient@example.test",
+        appointment_id: "appt-live",
+      },
+    });
+
+    await processNotifications();
+
+    const queried = (db.eventTypeFilters ?? []).flat().map(String);
+    expect(queried).toContain("appointment_confirmed");
+    expect(queried).not.toContain("appointment_reminder");
+    expect(queried).not.toContain("appointment_rescheduled");
+  });
+
+  it("falls back to the plain pending query when the priority query errors", async () => {
+    db.failEventTypeFilter = true;
+    db.notifications.push({
+      id: "fresh-confirm",
+      channel: "email",
+      status: "pending",
+      event_type: "appointment_confirmed",
+      scheduled_at: hoursAgo(0.1),
+      created_at: hoursAgo(0.1),
+      title: "Appointment Confirmed",
+      message: "Confirmed",
+      payload: {
+        email: "patient@example.test",
+        appointment_id: "appt-live",
+      },
+    });
+
+    await processNotifications();
+
+    expect(db.notifications[0].status).toBe("sent");
+    expect(loggedText()).toContain("Priority notification query failed");
+  });
+
   it("sends time-sensitive booking mail even when 100 older non-expiring rows fill the scan window", async () => {
     for (let i = 0; i < 100; i++) {
       db.notifications.push({
